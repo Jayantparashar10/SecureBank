@@ -1,0 +1,2347 @@
+openapi: 3.0.3
+info:
+  title: SecureBank API
+  version: 1.0.0
+  description: |
+    The contract between the Next.js frontend and the Go API. It is the source of truth for
+    the TypeScript client types (`frontend/src/lib/api/schema.d.ts`) and the OWASP ZAP API
+    scan. The Go router is checked against it by `backend/internal/api/contract_test.go`:
+    every route here exists, and nothing else is exposed.
+
+    Conventions (backend plan, "Conventions"):
+    - JSON in `snake_case`, UTF-8. Request bodies must be `application/json`; unknown fields,
+      several objects or trailing data → 400. The KYC upload is `multipart/form-data`.
+    - Every exposed ID is a UUIDv4. Customer IDs are `SB` + 8 digits; transfer references are
+      `TXN` + 10 base32 characters.
+    - Timestamps are UTC RFC 3339. Date filters (`from`, `to`) are India dates (`YYYY-MM-DD`,
+      Asia/Kolkata), both included.
+    - Money is a decimal string matching `^[0-9]{1,7}(\.[0-9]{1,2})?$`, never a number.
+    - The session is the `__Host-sb_session` cookie (HttpOnly, Secure, SameSite=Strict).
+      Every POST and DELETE must send `X-CSRF-Token` (from `GET /auth/csrf`), else 403
+      `csrf_failed`. **The token rotates** whenever the session's level changes (register,
+      the password step of sign-in, the second factor, the re-enrolment confirm) and at
+      logout: fetch `GET /auth/csrf` again after each of these.
+    - Lists use keyset paging: `?cursor=<opaque>&limit=<1..50>` (default 20) →
+      `next_cursor` or `null`.
+    - Every non-2xx response is the `Error` envelope, with an `X-Request-ID` header. Another
+      user's resource is always 404, never 403.
+
+    Session levels: `anonymous` → `onboarding` → `pre_2fa` → `full`. Each operation's
+    description starts with its access rule. A wrong level is 401, a wrong role 403.
+
+    **401 is not always "signed out".** A wrong password, a wrong second factor and
+    `captcha_required` are 401s on the sign-in routes, and `GET /auth/me` is 401 for an
+    anonymous or pre-2FA session. The client treats a 401 as "the session ended" only on
+    other routes.
+
+    Background requests (notification and onboarding-status polls) extend the 5-minute idle
+    timer like any other request (plan amendment 1). So **every response of an onboarding or
+    full session** carries `X-Session-Idle-Expires` and `X-Session-Absolute-Expires` (RFC 3339,
+    UTC), and the client's session timer always uses the latest values. Anonymous and pre-2FA
+    sessions get neither header.
+servers:
+  - url: /api
+
+tags:
+  - name: session
+  - name: auth
+  - name: onboarding
+  - name: settings
+  - name: accounts
+  - name: payees
+  - name: transfers
+  - name: notifications
+  - name: staff
+  - name: audit
+  - name: system
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: __Host-sb_session
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    cron:
+      type: http
+      scheme: bearer
+      description: "`Authorization: Bearer <CRON_SECRET>`, sent by Vercel Cron."
+
+  headers:
+    RequestID:
+      description: The request's ID; quote it when reporting a problem.
+      schema: { type: string, format: uuid }
+    RetryAfter:
+      description: Whole seconds to wait before trying again.
+      schema: { type: integer, minimum: 1 }
+    SessionIdleExpires:
+      description: When the session ends if no request arrives (never after the absolute expiry).
+      schema: { type: string, format: date-time }
+    SessionAbsoluteExpires:
+      description: When the session ends regardless of activity (30 minutes after sign-in).
+      schema: { type: string, format: date-time }
+
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      description: The `next_cursor` of the previous page; omit for the first page.
+      schema: { type: string, maxLength: 200 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    FromDate:
+      name: from
+      in: query
+      description: First India date included (`YYYY-MM-DD`).
+      schema: { type: string, format: date }
+    ToDate:
+      name: to
+      in: query
+      description: Last India date included (`YYYY-MM-DD`).
+      schema: { type: string, format: date }
+    AccountID:
+      name: account_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    PayeeID:
+      name: payee_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    TransferID:
+      name: transfer_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    SessionID:
+      name: session_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    DeviceID:
+      name: device_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    NotificationID:
+      name: notification_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    KYCID:
+      name: kyc_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+    RequestID:
+      name: request_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/UUID" }
+
+  responses:
+    NoContent:
+      description: Done.
+    Error:
+      description: Any refusal or failure, as the error envelope.
+      headers:
+        X-Request-ID: { $ref: "#/components/headers/RequestID" }
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthenticated:
+      description: No valid session, or the wrong session level.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Wrong role, or the CSRF token is missing or stale (`csrf_failed`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Doesn't exist, or belongs to someone else.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Wrong state for this action.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ValidationFailed:
+      description: "`error.fields` names each invalid field with a message to show."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Locked:
+      description: Locked (sign-in, PIN or code). `Retry-After` is set when the lock is timed.
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many requests.
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    # ---- Primitives ----
+    UUID:
+      type: string
+      format: uuid
+    Timestamp:
+      type: string
+      format: date-time
+      description: UTC, RFC 3339.
+    Amount:
+      type: string
+      pattern: '^[0-9]{1,7}(\.[0-9]{1,2})?$'
+      example: "5000.00"
+    CustomerID:
+      type: string
+      pattern: '^SB[0-9]{8}$'
+      example: SB12345678
+    OTP:
+      type: string
+      pattern: '^[0-9]{6}$'
+    PIN:
+      type: string
+      pattern: '^[0-9]{6}$'
+    Text:
+      type: string
+      description: Plain text; control characters other than a newline are refused.
+    NextCursor:
+      type: string
+      nullable: true
+
+    # ---- Errors ----
+    ErrorCode:
+      type: string
+      enum:
+        - bad_request
+        - unauthenticated
+        - captcha_required
+        - forbidden
+        - csrf_failed
+        - not_found
+        - method_not_allowed
+        - conflict
+        - too_large
+        - validation_failed
+        - locked
+        - rate_limited
+        - internal
+    Error:
+      type: object
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { $ref: "#/components/schemas/ErrorCode" }
+            message:
+              type: string
+              description: Safe to show the user as is.
+            fields:
+              type: object
+              description: |
+                Field name → message, for 422. A wrong transaction PIN names the attempts
+                left in `fields.pin` ("Incorrect PIN. 2 attempts left.").
+              additionalProperties: { type: string }
+        request_id: { type: string }
+
+    # ---- Enums ----
+    Role:
+      type: string
+      enum: [customer, support, manager, auditor]
+    UserStatus:
+      type: string
+      enum: [onboarding, pending_kyc, active, frozen, closed]
+    AuthLevel:
+      type: string
+      enum: [anonymous, onboarding, pre_2fa, full]
+    OnboardingStep:
+      type: string
+      enum: [verify_email, totp_setup, pin_setup, kyc, kyc_pending]
+    StaffSummary:
+      type: object
+      required: [pending_kyc, pending_requests, held_transfers]
+      properties:
+        pending_kyc: { type: integer, minimum: 0 }
+        pending_requests: { type: integer, minimum: 0, description: Pending and not expired. }
+        held_transfers: { type: integer, minimum: 0, nullable: true }
+    KYCStatus:
+      type: string
+      enum: [pending, approved, rejected]
+    DocType:
+      type: string
+      enum: [national_id, passport, driving_licence]
+    AccountStatus:
+      type: string
+      enum: [active, frozen, closed]
+    PayeeStatus:
+      type: string
+      enum: [pending_otp, cooling, active, removed]
+    TransferStatus:
+      type: string
+      enum: [awaiting_pin, awaiting_otp, completed, held, rejected, cancelled, expired, failed]
+    HoldReason:
+      type: string
+      enum: [new_payee, most_of_balance, new_device]
+    StaffRequestType:
+      type: string
+      enum: [freeze_account, unfreeze_account, cash_deposit, reset_authenticator]
+    StaffRequestStatus:
+      type: string
+      enum: [pending, approved, rejected, expired]
+
+    # ---- Session and sign-in ----
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok] }
+    CSRFToken:
+      type: object
+      required: [csrf_token]
+      properties:
+        csrf_token: { type: string }
+    Keepalive:
+      type: object
+      required: [idle_expires_at, absolute_expires_at]
+      properties:
+        idle_expires_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          description: Never later than `absolute_expires_at`.
+        absolute_expires_at: { $ref: "#/components/schemas/Timestamp" }
+    User:
+      type: object
+      required: [customer_id, full_name, role, status]
+      properties:
+        customer_id:
+          allOf: [{ $ref: "#/components/schemas/CustomerID" }]
+          nullable: true
+          description: "`null` until the email address is verified."
+        full_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        status: { $ref: "#/components/schemas/UserStatus" }
+    Me:
+      type: object
+      required: [user, auth_level, onboarding_step, previous_login, idle_expires_at, absolute_expires_at]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        auth_level: { $ref: "#/components/schemas/AuthLevel" }
+        onboarding_step:
+          allOf: [{ $ref: "#/components/schemas/OnboardingStep" }]
+          nullable: true
+          description: "`null` once onboarding is finished."
+        previous_login:
+          type: object
+          nullable: true
+          description: |
+            The sign-in before this session's (as /auth/login/totp reported it). `null` for a
+            first sign-in, and for sessions that didn't come from a full sign-in (onboarding).
+          required: [at, ip]
+          properties:
+            at: { $ref: "#/components/schemas/Timestamp" }
+            ip: { type: string }
+        idle_expires_at: { $ref: "#/components/schemas/Timestamp" }
+        absolute_expires_at: { $ref: "#/components/schemas/Timestamp" }
+    LoginRequest:
+      type: object
+      required: [customer_id, password]
+      additionalProperties: false
+      properties:
+        customer_id: { $ref: "#/components/schemas/CustomerID" }
+        password: { type: string, maxLength: 1024 }
+        captcha_token:
+          type: string
+          maxLength: 2048
+          description: Turnstile token; required once the API answers `captcha_required`.
+    LoginResponse:
+      type: object
+      required: [next]
+      properties:
+        next:
+          type: string
+          enum: [totp, totp_enroll, onboarding]
+          description: |
+            `totp`: ask for the authenticator or a recovery code. `totp_enroll`: the
+            authenticator was reset by staff; verify the emailed code (`challenge_id`), then set
+            up the authenticator again. `onboarding`: signed in to finish onboarding
+            (amendment 2); route by `GET /auth/me` → `onboarding_step`.
+        challenge_id:
+          allOf: [{ $ref: "#/components/schemas/UUID" }]
+          description: Only with `totp_enroll`. To get a new code, sign in again (after 60 s).
+    SecondFactorRequest:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `code` and `recovery_code`.
+      properties:
+        code: { $ref: "#/components/schemas/OTP" }
+        recovery_code: { type: string, maxLength: 32 }
+    SecondFactorResponse:
+      type: object
+      required: [user, previous_login, new_device]
+      properties:
+        user: { $ref: "#/components/schemas/User" }
+        previous_login:
+          type: object
+          nullable: true
+          required: [at, ip]
+          properties:
+            at: { $ref: "#/components/schemas/Timestamp" }
+            ip: { type: string }
+        new_device: { type: boolean }
+    ChallengeRequest:
+      type: object
+      required: [challenge_id, otp]
+      additionalProperties: false
+      properties:
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+        otp: { $ref: "#/components/schemas/OTP" }
+    Challenge:
+      type: object
+      required: [challenge_id]
+      properties:
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+    NextTOTPSetup:
+      type: object
+      required: [next]
+      properties:
+        next: { type: string, enum: [totp_setup] }
+
+    # ---- Registration and onboarding ----
+    RegisterRequest:
+      type: object
+      required: [full_name, email, mobile, password, captcha_token]
+      additionalProperties: false
+      properties:
+        full_name: { type: string, pattern: "^[A-Za-z][A-Za-z .'-]{1,59}$" }
+        email: { type: string, format: email, maxLength: 254 }
+        mobile: { type: string, pattern: '^[6-9][0-9]{9}$' }
+        password:
+          type: string
+          minLength: 10
+          maxLength: 128
+          description: Not in the Pwned Passwords list; must not contain the email address.
+        captcha_token: { type: string }
+    EmailVerified:
+      type: object
+      required: [customer_id, next]
+      properties:
+        customer_id: { $ref: "#/components/schemas/CustomerID" }
+        next: { type: string, enum: [totp_setup] }
+    TOTPEnrolment:
+      type: object
+      required: [qr_png_base64, manual_key]
+      properties:
+        qr_png_base64:
+          type: string
+          description: A PNG, base64; show as `data:image/png;base64,…`.
+        manual_key: { type: string }
+    CodeRequest:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: { $ref: "#/components/schemas/OTP" }
+    RecoveryCodes:
+      type: object
+      required: [recovery_codes]
+      properties:
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          description: Shown once; never stored by the client.
+          items: { type: string, example: abcde-fghij }
+    TOTPConfirmed:
+      allOf:
+        - { $ref: "#/components/schemas/RecoveryCodes" }
+        - type: object
+          properties:
+            sign_in:
+              allOf: [{ $ref: "#/components/schemas/SecondFactorResponse" }]
+              description: Only when a pre-2FA re-enrolment confirm completed the sign-in.
+    SetPINRequest:
+      type: object
+      required: [pin, pin_confirm]
+      additionalProperties: false
+      properties:
+        pin: { $ref: "#/components/schemas/PIN" }
+        pin_confirm: { $ref: "#/components/schemas/PIN" }
+    KYCUpload:
+      type: object
+      required: [doc_type, file]
+      properties:
+        doc_type: { $ref: "#/components/schemas/DocType" }
+        file:
+          type: string
+          format: binary
+          description: PDF, JPEG or PNG (checked by content), at most 4 MB. Sample documents only.
+    KYCUploaded:
+      type: object
+      required: [kyc_status]
+      properties:
+        kyc_status: { type: string, enum: [pending] }
+    OnboardingStatus:
+      type: object
+      required: [step, kyc_status]
+      properties:
+        step:
+          type: string
+          enum: [verify_email, totp_setup, pin_setup, kyc, kyc_pending, done]
+        kyc_status:
+          type: string
+          enum: [none, pending, approved, rejected]
+        reject_reason: { type: string }
+      description: |
+        After KYC approval the session stays at `onboarding`: the customer signs in again to
+        reach the bank screens (`/accounts` and the rest answer 401 until then).
+
+    # ---- Settings ----
+    ForgotPasswordRequest:
+      type: object
+      required: [customer_id, captcha_token]
+      additionalProperties: false
+      properties:
+        customer_id: { $ref: "#/components/schemas/CustomerID" }
+        captcha_token: { type: string, maxLength: 2048 }
+    ResetPasswordRequest:
+      type: object
+      required: [challenge_id, otp, new_password]
+      additionalProperties: false
+      properties:
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+        otp: { $ref: "#/components/schemas/OTP" }
+        new_password: { type: string, maxLength: 1024 }
+    SettingsOTPRequest:
+      type: object
+      required: [purpose]
+      additionalProperties: false
+      properties:
+        purpose:
+          type: string
+          enum: [change_password, change_pin, pin_reset]
+          description: |
+            Staff may ask only for `change_password`. For either PIN purpose the API issues the
+            one the PIN's lock state needs.
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, totp_code, challenge_id, otp, new_password]
+      additionalProperties: false
+      properties:
+        current_password: { type: string, maxLength: 1024 }
+        totp_code: { $ref: "#/components/schemas/OTP" }
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+        otp: { $ref: "#/components/schemas/OTP" }
+        new_password: { type: string, maxLength: 1024 }
+    ChangePINRequest:
+      type: object
+      required: [totp_code, challenge_id, otp, new_pin]
+      additionalProperties: false
+      properties:
+        totp_code: { $ref: "#/components/schemas/OTP" }
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+        otp: { $ref: "#/components/schemas/OTP" }
+        new_pin: { $ref: "#/components/schemas/PIN" }
+    StartEmailChangeRequest:
+      type: object
+      required: [new_email, totp_code]
+      additionalProperties: false
+      properties:
+        new_email: { type: string, format: email, maxLength: 254 }
+        totp_code: { $ref: "#/components/schemas/OTP" }
+    EmailChangeChallenges:
+      type: object
+      required: [old_challenge_id, new_challenge_id]
+      properties:
+        old_challenge_id: { $ref: "#/components/schemas/UUID" }
+        new_challenge_id: { $ref: "#/components/schemas/UUID" }
+    ConfirmEmailChangeRequest:
+      type: object
+      required: [old_challenge_id, old_otp, new_challenge_id, new_otp]
+      additionalProperties: false
+      properties:
+        old_challenge_id: { $ref: "#/components/schemas/UUID" }
+        old_otp: { $ref: "#/components/schemas/OTP" }
+        new_challenge_id: { $ref: "#/components/schemas/UUID" }
+        new_otp: { $ref: "#/components/schemas/OTP" }
+    TOTPCodeRequest:
+      type: object
+      required: [totp_code]
+      additionalProperties: false
+      properties:
+        totp_code: { $ref: "#/components/schemas/OTP" }
+    Profile:
+      type: object
+      required: [customer_id, full_name, email_masked, mobile_masked, created_at]
+      properties:
+        customer_id: { type: string, example: SB12345678 }
+        full_name: { type: string }
+        email_masked: { type: string, example: a***@example.com }
+        mobile_masked: { type: string, example: XXXXXX3210 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+    SessionInfo:
+      type: object
+      required: [id, device_label, ip, created_at, last_seen_at, current]
+      properties:
+        id: { $ref: "#/components/schemas/UUID" }
+        device_label: { type: string }
+        ip: { type: string }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        last_seen_at: { $ref: "#/components/schemas/Timestamp" }
+        current: { type: boolean }
+    Device:
+      type: object
+      required: [id, label, first_seen_at, last_seen_at]
+      properties:
+        id: { $ref: "#/components/schemas/UUID" }
+        label: { type: string }
+        first_seen_at: { $ref: "#/components/schemas/Timestamp" }
+        last_seen_at: { $ref: "#/components/schemas/Timestamp" }
+    LoginHistoryPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [at, ip, device_label, outcome]
+            properties:
+              at: { $ref: "#/components/schemas/Timestamp" }
+              ip: { type: string }
+              device_label: { type: string }
+              outcome:
+                type: string
+                enum: [success, bad_password, bad_totp, locked, captcha_failed]
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+
+    # ---- Accounts ----
+    Account:
+      type: object
+      required: [id, type, masked_number, handle, balance, status]
+      properties:
+        id: { $ref: "#/components/schemas/UUID" }
+        type: { type: string, enum: [savings, treasury] }
+        account_number:
+          type: string
+          pattern: '^[0-9]{12}$'
+          description: Only from `GET /accounts/{account_id}`.
+        masked_number: { type: string, example: XXXXXXXX1234 }
+        handle: { type: string, example: asha1234@securebank }
+        balance: { $ref: "#/components/schemas/Amount" }
+        status: { $ref: "#/components/schemas/AccountStatus" }
+        created_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          description: Only from `GET /accounts/{account_id}`.
+    TransactionsPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, reference, direction, amount, counterparty_masked, remark, status, created_at, balance_after]
+            properties:
+              id: { $ref: "#/components/schemas/UUID" }
+              reference: { type: string }
+              direction: { type: string, enum: [debit, credit] }
+              amount: { $ref: "#/components/schemas/Amount" }
+              counterparty_masked: { type: string }
+              remark: { type: string }
+              status:
+                type: string
+                enum: [completed, held, failed, rejected]
+              created_at: { $ref: "#/components/schemas/Timestamp" }
+              balance_after:
+                allOf: [{ $ref: "#/components/schemas/Amount" }]
+                nullable: true
+                description: Only for completed lines.
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+
+    Limits:
+      type: object
+      required: [per_transfer, daily, used_today, daily_remaining, daily_used_percent, transfers_this_hour, hourly_max]
+      description: |
+        The remaining amount and the percentage are computed by the server, so the browser
+        never does arithmetic on money. A held transfer released by a manager skips the limits,
+        so `used_today` can pass `daily` (then `daily_remaining` is 0.00 and the percentage 100).
+      properties:
+        per_transfer: { $ref: "#/components/schemas/Amount" }
+        daily: { $ref: "#/components/schemas/Amount" }
+        used_today: { $ref: "#/components/schemas/Amount" }
+        daily_remaining: { $ref: "#/components/schemas/Amount" }
+        daily_used_percent: { type: integer, minimum: 0, maximum: 100, description: Rounded down. }
+        transfers_this_hour: { type: integer, minimum: 0 }
+        hourly_max: { type: integer }
+
+    # ---- Payees ----
+    PayeeLookupRequest:
+      type: object
+      required: [handle_or_account]
+      additionalProperties: false
+      properties:
+        handle_or_account:
+          type: string
+          maxLength: 64
+          description: A handle (`name1234@securebank`) or a 12-digit account number.
+    PayeeLookup:
+      type: object
+      required: [display_name_masked, lookup_token]
+      properties:
+        display_name_masked: { type: string, example: R**** Sharma }
+        lookup_token: { type: string, description: Valid 10 minutes, once. }
+    AddPayeeRequest:
+      type: object
+      required: [lookup_token, nickname]
+      additionalProperties: false
+      properties:
+        lookup_token: { type: string, maxLength: 64 }
+        nickname: { type: string, pattern: '^[A-Za-z0-9 ]{1,30}$' }
+    PayeeAdded:
+      type: object
+      required: [payee_id, status, challenge_id]
+      properties:
+        payee_id: { $ref: "#/components/schemas/UUID" }
+        status: { type: string, enum: [pending_otp] }
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+    PayeeVerified:
+      type: object
+      required: [status, active_at]
+      properties:
+        status: { type: string, enum: [cooling] }
+        active_at: { $ref: "#/components/schemas/Timestamp" }
+    Payee:
+      type: object
+      required: [id, nickname, display_name_masked, masked_number, status, active_at]
+      properties:
+        id: { $ref: "#/components/schemas/UUID" }
+        nickname: { type: string }
+        display_name_masked: { type: string }
+        masked_number: { type: string }
+        status: { $ref: "#/components/schemas/PayeeStatus" }
+        active_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          nullable: true
+          description: When a cooling payee becomes usable.
+
+    # ---- Transfers ----
+    CreateTransferRequest:
+      type: object
+      required: [from_account_id, payee_id, amount]
+      additionalProperties: false
+      properties:
+        from_account_id: { $ref: "#/components/schemas/UUID" }
+        payee_id: { $ref: "#/components/schemas/UUID" }
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Amount" }]
+          description: 0.01 to 25000.00.
+        remark: { type: string, maxLength: 100 }
+    TransferSummary:
+      type: object
+      required: [amount, from_masked, payee_masked]
+      properties:
+        amount: { $ref: "#/components/schemas/Amount" }
+        from_masked: { type: string }
+        payee_masked: { type: string }
+    TransferDraft:
+      type: object
+      required: [transfer_id, reference, status, summary, expires_at]
+      properties:
+        transfer_id: { $ref: "#/components/schemas/UUID" }
+        reference: { type: string }
+        status: { $ref: "#/components/schemas/TransferStatus" }
+        summary: { $ref: "#/components/schemas/TransferSummary" }
+        expires_at: { $ref: "#/components/schemas/Timestamp" }
+    PINRequest:
+      type: object
+      required: [pin]
+      additionalProperties: false
+      properties:
+        pin: { $ref: "#/components/schemas/PIN" }
+    TransferChallenge:
+      type: object
+      required: [challenge_id, otp_expires_at]
+      properties:
+        status: { type: string, enum: [awaiting_otp], description: Only from the PIN step. }
+        challenge_id: { $ref: "#/components/schemas/UUID" }
+        otp_expires_at: { $ref: "#/components/schemas/Timestamp" }
+    TransferResult:
+      type: object
+      required: [status, reference, new_balance]
+      properties:
+        status: { type: string, enum: [completed, held] }
+        reference: { type: string }
+        new_balance: { $ref: "#/components/schemas/Amount" }
+    TransferCancelled:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [cancelled] }
+    Transfer:
+      type: object
+      required: [transfer_id, reference, status, summary, remark, hold_reason, created_at, completed_at, expires_at, history]
+      properties:
+        transfer_id: { $ref: "#/components/schemas/UUID" }
+        reference: { type: string }
+        status: { $ref: "#/components/schemas/TransferStatus" }
+        summary: { $ref: "#/components/schemas/TransferSummary" }
+        remark: { type: string }
+        hold_reason:
+          allOf: [{ $ref: "#/components/schemas/HoldReason" }]
+          nullable: true
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        completed_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          nullable: true
+        expires_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          nullable: true
+          description: For a draft (awaiting PIN or code), when it expires if left untouched; null otherwise.
+        history:
+          type: array
+          items:
+            type: object
+            required: [status, at]
+            properties:
+              status: { $ref: "#/components/schemas/TransferStatus" }
+              at: { $ref: "#/components/schemas/Timestamp" }
+    HeldTransfersPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [transfer_id, reference, customer_id, amount, hold_reason, created_at]
+            properties:
+              transfer_id: { $ref: "#/components/schemas/UUID" }
+              reference: { type: string }
+              customer_id: { $ref: "#/components/schemas/CustomerID" }
+              amount: { $ref: "#/components/schemas/Amount" }
+              hold_reason: { $ref: "#/components/schemas/HoldReason" }
+              created_at: { $ref: "#/components/schemas/Timestamp" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    ReleaseResult:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [completed, failed]
+          description: "`failed` when the balance or a status no longer allows it."
+    ReasonRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    Rejected:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [rejected] }
+
+    # ---- Notifications ----
+    NotificationsPage:
+      type: object
+      required: [items, unread_count, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, kind, title, body, read_at, created_at]
+            properties:
+              id: { $ref: "#/components/schemas/UUID" }
+              kind: { type: string, description: The alert's template name, e.g. debit_alert. }
+              title: { type: string }
+              body: { type: string, description: Plain text; render as text. }
+              read_at:
+                allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+                nullable: true
+              created_at: { $ref: "#/components/schemas/Timestamp" }
+        unread_count: { type: integer, minimum: 0 }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+
+    # ---- Staff ----
+    StaffCustomer:
+      type: object
+      required: [customer_id, full_name, email_masked, mobile_masked, joined_at]
+      properties:
+        customer_id: { $ref: "#/components/schemas/CustomerID" }
+        full_name: { type: string }
+        email_masked: { type: string, example: a***@example.com }
+        mobile_masked: { type: string, example: XXXXXX3210 }
+        joined_at: { $ref: "#/components/schemas/Timestamp" }
+    KYCQueuePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [kyc_id, customer_id, full_name, doc_type, uploaded_at, status]
+            properties:
+              kyc_id: { $ref: "#/components/schemas/UUID" }
+              customer_id: { $ref: "#/components/schemas/CustomerID" }
+              full_name: { type: string }
+              doc_type: { $ref: "#/components/schemas/DocType" }
+              uploaded_at: { $ref: "#/components/schemas/Timestamp" }
+              status: { $ref: "#/components/schemas/KYCStatus" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    KYCDetail:
+      type: object
+      required: [customer, doc_type, mime, size_bytes, sha256, status, uploaded_at]
+      properties:
+        customer: { $ref: "#/components/schemas/StaffCustomer" }
+        doc_type: { $ref: "#/components/schemas/DocType" }
+        mime: { type: string, enum: [application/pdf, image/jpeg, image/png] }
+        size_bytes: { type: integer, minimum: 1, maximum: 4194304 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        status: { $ref: "#/components/schemas/KYCStatus" }
+        reject_reason: { type: string }
+        uploaded_at: { $ref: "#/components/schemas/Timestamp" }
+    KYCDecisionRequest:
+      type: object
+      required: [decision]
+      additionalProperties: false
+      properties:
+        decision: { type: string, enum: [approve, reject] }
+        reason: { type: string, maxLength: 500, description: Required to reject. }
+    KYCDecision:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [approved, rejected] }
+        account_masked: { type: string, description: The new account, on approval. }
+    CustomerLookup:
+      type: object
+      required: [customer, accounts, status, kyc_status]
+      properties:
+        customer: { $ref: "#/components/schemas/StaffCustomer" }
+        accounts:
+          type: array
+          items:
+            type: object
+            required: [id, type, masked_number, handle, balance, status]
+            properties:
+              id: { $ref: "#/components/schemas/UUID" }
+              type: { type: string, enum: [savings, treasury] }
+              masked_number: { type: string }
+              handle: { type: string }
+              balance: { $ref: "#/components/schemas/Amount" }
+              status: { $ref: "#/components/schemas/AccountStatus" }
+        status: { $ref: "#/components/schemas/UserStatus" }
+        kyc_status: { type: string, enum: [none, pending, approved, rejected] }
+    RaiseStaffRequest:
+      type: object
+      required: [type, target_customer_id, reason]
+      additionalProperties: false
+      properties:
+        type: { $ref: "#/components/schemas/StaffRequestType" }
+        target_customer_id: { $ref: "#/components/schemas/CustomerID" }
+        account_id:
+          allOf: [{ $ref: "#/components/schemas/UUID" }]
+          description: Required for freeze, unfreeze and cash deposit; that customer's account.
+        amount:
+          allOf: [{ $ref: "#/components/schemas/Amount" }]
+          description: Cash deposit only, 0.01 to 100000.00.
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    StaffRequestRaised:
+      type: object
+      required: [request_id, status]
+      properties:
+        request_id: { $ref: "#/components/schemas/UUID" }
+        status: { type: string, enum: [pending] }
+    StaffRequestsPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [request_id, type, target_customer_id, account_masked, amount, reason, status, maker_customer_id, created_at, expires_at]
+            properties:
+              request_id: { $ref: "#/components/schemas/UUID" }
+              type: { $ref: "#/components/schemas/StaffRequestType" }
+              target_customer_id: { $ref: "#/components/schemas/CustomerID" }
+              account_masked: { type: string, nullable: true }
+              amount:
+                allOf: [{ $ref: "#/components/schemas/Amount" }]
+                nullable: true
+              reason: { type: string }
+              status: { $ref: "#/components/schemas/StaffRequestStatus" }
+              maker_customer_id:
+                allOf: [{ $ref: "#/components/schemas/CustomerID" }]
+                description: The staff member who raised it; managers can't decide their own.
+              created_at: { $ref: "#/components/schemas/Timestamp" }
+              expires_at: { $ref: "#/components/schemas/Timestamp" }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    Approved:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [approved] }
+
+    # ---- Audit ----
+    AuditPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [seq, occurred_at, actor, actor_role, category, action, target, ip, details]
+            properties:
+              seq: { type: integer, format: int64 }
+              occurred_at: { $ref: "#/components/schemas/Timestamp" }
+              actor:
+                allOf: [{ $ref: "#/components/schemas/CustomerID" }]
+                nullable: true
+              actor_role: { type: string, nullable: true }
+              category: { type: string, enum: [security, account, money, staff] }
+              action: { type: string }
+              target:
+                type: object
+                nullable: true
+                required: [type, id]
+                properties:
+                  type: { type: string }
+                  id: { type: string }
+              ip: { type: string, nullable: true }
+              details:
+                type: object
+                additionalProperties: { type: string }
+        next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    AuditVerification:
+      type: object
+      required: [valid, checked]
+      properties:
+        valid: { type: boolean }
+        checked: { type: integer, format: int64 }
+        broken_at_seq: { type: integer, format: int64, description: Only when `valid` is false. }
+    CronResult:
+      type: object
+      required: [expired, deleted, reconciliation_ok]
+      properties:
+        expired:
+          type: object
+          required: [transfers, staff_requests]
+          properties:
+            transfers: { type: integer }
+            staff_requests: { type: integer }
+        deleted:
+          type: object
+          required: [sessions, user_sessions, otp_challenges, payee_lookups, rate_limits]
+          properties:
+            sessions: { type: integer }
+            user_sessions: { type: integer }
+            otp_challenges: { type: integer }
+            payee_lookups: { type: integer }
+            rate_limits: { type: integer }
+        reconciliation_ok: { type: boolean }
+
+paths:
+  # ================= Session and sign-in =================
+  /health:
+    get:
+      tags: [system]
+      operationId: health
+      description: "Access: public. No session, no database."
+      security: []
+      responses:
+        "200":
+          description: Up.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /auth/csrf:
+    get:
+      tags: [session]
+      operationId: getCSRFToken
+      description: "Access: public. Starts an anonymous session if there is none."
+      security: []
+      responses:
+        "200":
+          description: The session's CSRF token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CSRFToken" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/me:
+    get:
+      tags: [session]
+      operationId: getMe
+      description: "Access: onboarding or full session (401 when anonymous or pre-2FA)."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Who is signed in, and when the session expires.
+          headers:
+            X-Session-Idle-Expires: { $ref: "#/components/headers/SessionIdleExpires" }
+            X-Session-Absolute-Expires: { $ref: "#/components/headers/SessionAbsoluteExpires" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/logout:
+    post:
+      tags: [session]
+      operationId: logout
+      description: "Access: any session. Fetch a new CSRF token afterwards."
+      security: [{ session: [], csrf: [] }]
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/session/keepalive:
+    post:
+      tags: [session]
+      operationId: keepalive
+      description: "Access: onboarding or full session. Extends the idle timer (never past the absolute limit)."
+      security: [{ session: [], csrf: [] }]
+      responses:
+        "200":
+          description: The new idle expiry, and the absolute one.
+          headers:
+            X-Session-Idle-Expires: { $ref: "#/components/headers/SessionIdleExpires" }
+            X-Session-Absolute-Expires: { $ref: "#/components/headers/SessionAbsoluteExpires" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Keepalive" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      description: |
+        Access: public; 20 per 15 minutes per IP. Wrong ID or password → 401 `unauthenticated`
+        with one generic message; from the 3rd failure in 15 minutes → 401 `captcha_required`
+        (send `captcha_token`); the 5th → 423 with `Retry-After`. The session becomes pre-2FA
+        (5 minutes) or, for `next: onboarding`, onboarding. The CSRF token rotates.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Password accepted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/login/totp:
+    post:
+      tags: [auth]
+      operationId: loginSecondFactor
+      description: |
+        Access: pre-2FA. A wrong code → 422 on `code` or `recovery_code` (counts towards the
+        sign-in lock); the failure that completes 5 → 423 with `Retry-After`, and the sign-in
+        ends. 401 when the sign-in can't continue: the 5-minute pre-2FA window has passed, or
+        staff reset the authenticator after the password step (the next sign-in gets
+        `totp_enroll`). 409 while a re-enrolment is pending. Success renews the session (full,
+        or onboarding per amendment 2), ends the user's other sessions, sets the
+        remembered-device cookie and rotates the CSRF token.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SecondFactorRequest" }
+      responses:
+        "200":
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecondFactorResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/login/verify-email:
+    post:
+      tags: [auth]
+      operationId: loginVerifyEmail
+      description: "Access: pre-2FA after `next: totp_enroll`. Then set up the authenticator with /onboarding/totp/*."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChallengeRequest" }
+      responses:
+        "200":
+          description: Code accepted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NextTOTPSetup" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/password/forgot:
+    post:
+      tags: [auth]
+      operationId: forgotPassword
+      description: "Access: public; 3 per hour per customer ID. The same 202 for unknown IDs. The reset must happen in the same browser session."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ForgotPasswordRequest" }
+      responses:
+        "202":
+          description: A code was emailed (if the ID exists).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Challenge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /auth/password/reset:
+    post:
+      tags: [auth]
+      operationId: resetPassword
+      description: "Access: public, same session as the forgot request. Ends every session of the user."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResetPasswordRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Registration and onboarding =================
+  /auth/register:
+    post:
+      tags: [onboarding]
+      operationId: register
+      description: |
+        Access: public; 5 per hour per IP. The same 202 whether or not the email is taken.
+        The session becomes onboarding and the CSRF token rotates.
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "202":
+          description: A verification code was emailed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Challenge" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/email/verify:
+    post:
+      tags: [onboarding]
+      operationId: verifyEmail
+      description: "Access: onboarding."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChallengeRequest" }
+      responses:
+        "200":
+          description: Verified; shows the new customer ID.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EmailVerified" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/email/resend:
+    post:
+      tags: [onboarding]
+      operationId: resendVerification
+      description: "Access: onboarding. 60 s between codes, 5 per hour."
+      security: [{ session: [], csrf: [] }]
+      responses:
+        "202":
+          description: A new code was emailed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Challenge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/totp/start:
+    post:
+      tags: [onboarding]
+      operationId: startTOTP
+      description: "Access: onboarding with a verified email, or pre-2FA re-enrolment after its email code. 409 once confirmed."
+      security: [{ session: [], csrf: [] }]
+      responses:
+        "200":
+          description: The secret to scan.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TOTPEnrolment" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/totp/confirm:
+    post:
+      tags: [onboarding]
+      operationId: confirmTOTP
+      description: |
+        Access: as /onboarding/totp/start. A re-enrolment confirm also completes the sign-in
+        like /auth/login/totp (session renewed, CSRF token rotated).
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CodeRequest" }
+      responses:
+        "200":
+          description: Confirmed; the recovery codes, shown once.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TOTPConfirmed" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/pin:
+    post:
+      tags: [onboarding]
+      operationId: setPIN
+      description: "Access: onboarding with a verified email and a confirmed authenticator. Weak PINs → 422."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetPINRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/kyc:
+    post:
+      tags: [onboarding]
+      operationId: uploadKYC
+      description: "Access: onboarding at the `kyc` step (409 otherwise). Body limit 4 MB + 64 KB."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: "#/components/schemas/KYCUpload" }
+      responses:
+        "202":
+          description: Under review.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KYCUploaded" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /onboarding/status:
+    get:
+      tags: [onboarding]
+      operationId: getOnboardingStatus
+      description: "Access: customer, onboarding or full session."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The onboarding step and KYC state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OnboardingStatus" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Settings =================
+  /me/otp:
+    post:
+      tags: [settings]
+      operationId: requestSettingsOTP
+      description: "Access: full session (staff: `change_password` only, else 403)."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SettingsOTPRequest" }
+      responses:
+        "202":
+          description: A code was emailed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Challenge" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/password:
+    post:
+      tags: [settings]
+      operationId: changePassword
+      description: "Access: full session. Ends the user's other sessions."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePasswordRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/pin:
+    post:
+      tags: [settings]
+      operationId: changePIN
+      description: "Access: customer. Also unlocks a locked PIN."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePINRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/email/start:
+    post:
+      tags: [settings]
+      operationId: startEmailChange
+      description: "Access: customer. Codes go to the old and the new address."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StartEmailChangeRequest" }
+      responses:
+        "202":
+          description: Both codes were emailed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EmailChangeChallenges" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/email/confirm:
+    post:
+      tags: [settings]
+      operationId: confirmEmailChange
+      description: "Access: customer. 409 if the new address is taken."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfirmEmailChangeRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/recovery-codes:
+    post:
+      tags: [settings]
+      operationId: regenerateRecoveryCodes
+      description: "Access: full session. Replaces every recovery code."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TOTPCodeRequest" }
+      responses:
+        "200":
+          description: The new codes, shown once.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryCodes" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/freeze:
+    post:
+      tags: [settings]
+      operationId: freezeAccount
+      description: "Access: customer. Freezes the accounts and ends the session; only staff can unfreeze."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TOTPCodeRequest" }
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/profile:
+    get:
+      tags: [settings]
+      operationId: getProfile
+      description: "Access: full session (any role). Email and mobile are masked."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The signed-in user's details.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/sessions:
+    get:
+      tags: [settings]
+      operationId: listSessions
+      description: "Access: full session."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The user's active sessions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SessionInfo" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/sessions/{session_id}:
+    delete:
+      tags: [settings]
+      operationId: revokeSession
+      description: "Access: full session, owner."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/SessionID" }]
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/devices:
+    get:
+      tags: [settings]
+      operationId: listDevices
+      description: "Access: full session."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Remembered devices.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Device" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/devices/{device_id}:
+    delete:
+      tags: [settings]
+      operationId: revokeDevice
+      description: "Access: full session, owner."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/DeviceID" }]
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/login-history:
+    get:
+      tags: [settings]
+      operationId: getLoginHistory
+      description: "Access: full session."
+      security: [{ session: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Sign-in attempts, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginHistoryPage" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Accounts =================
+  /accounts:
+    get:
+      tags: [accounts]
+      operationId: listAccounts
+      description: "Access: customer (frozen customers too)."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The customer's accounts, numbers masked.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Account" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /accounts/{account_id}:
+    get:
+      tags: [accounts]
+      operationId: getAccount
+      description: "Access: customer, owner. Includes the full account number."
+      security: [{ session: [] }]
+      parameters: [{ $ref: "#/components/parameters/AccountID" }]
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /accounts/{account_id}/transactions:
+    get:
+      tags: [accounts]
+      operationId: listTransactions
+      description: "Access: customer, owner. Range at most 1 year; `to` defaults to today, `from` to a year before it."
+      security: [{ session: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/AccountID" }
+        - { $ref: "#/components/parameters/FromDate" }
+        - { $ref: "#/components/parameters/ToDate" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Transactions, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransactionsPage" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /accounts/{account_id}/statement.csv:
+    get:
+      tags: [accounts]
+      operationId: downloadStatement
+      description: "Access: customer, owner. Formula-like cells are prefixed with `'`."
+      security: [{ session: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/AccountID" }
+        - { $ref: "#/components/parameters/FromDate" }
+        - { $ref: "#/components/parameters/ToDate" }
+      responses:
+        "200":
+          description: A CSV attachment.
+          content:
+            text/csv:
+              schema: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /limits:
+    get:
+      tags: [accounts]
+      operationId: getLimits
+      description: |
+        Access: customer. The transfer limits and today's use, counted exactly as a new
+        transfer is checked: completed and held transfers by when they were decided, today
+        (India day, from midnight IST) and in the rolling last hour.
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Limits and usage.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Limits" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Payees =================
+  /payees/lookup:
+    post:
+      tags: [payees]
+      operationId: lookUpPayee
+      description: "Access: customer; 10 per hour. Unknown, own, frozen and treasury accounts all give the same 404."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PayeeLookupRequest" }
+      responses:
+        "200":
+          description: Found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PayeeLookup" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /payees:
+    get:
+      tags: [payees]
+      operationId: listPayees
+      description: "Access: customer."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The customer's payees.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Payee" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [payees]
+      operationId: addPayee
+      description: "Access: customer. Emails a code bound to this payee; within 60 s of another code → 429."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddPayeeRequest" }
+      responses:
+        "201":
+          description: Added, waiting for the code.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PayeeAdded" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /payees/{payee_id}/verify:
+    post:
+      tags: [payees]
+      operationId: verifyPayee
+      description: "Access: customer, owner. Starts the 10-minute cooling period."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/PayeeID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChallengeRequest" }
+      responses:
+        "200":
+          description: Cooling until `active_at`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PayeeVerified" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /payees/{payee_id}/resend:
+    post:
+      tags: [payees]
+      operationId: resendPayeeCode
+      description: "Access: customer, owner. A new code for a payee still waiting for one (the first expired, was locked, or was refused by the 60 s spacing); no new lookup. 409 once confirmed; the OTP's 60 s spacing and 5 per hour apply (429)."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/PayeeID" }]
+      responses:
+        "200":
+          description: Sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Challenge" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /payees/{payee_id}:
+    delete:
+      tags: [payees]
+      operationId: removePayee
+      description: "Access: customer, owner."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/PayeeID" }]
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Transfers =================
+  /transfers:
+    post:
+      tags: [transfers]
+      operationId: createTransfer
+      description: |
+        Access: customer. The same `Idempotency-Key` with the same body returns the same
+        transfer; with a different body, 409. Over the daily limit → 422 on `amount`; over the
+        hourly count → 429. The draft expires 10 minutes after its last step.
+      security: [{ session: [], csrf: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A new UUID per transfer draft, reused on retries.
+          schema: { $ref: "#/components/schemas/UUID" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTransferRequest" }
+      responses:
+        "201":
+          description: The draft, waiting for the PIN.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferDraft" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /transfers/{transfer_id}:
+    get:
+      tags: [transfers]
+      operationId: getTransfer
+      description: "Access: customer, owner."
+      security: [{ session: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      responses:
+        "200":
+          description: The transfer and its status history.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Transfer" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /transfers/{transfer_id}/pin:
+    post:
+      tags: [transfers]
+      operationId: submitTransferPIN
+      description: |
+        Access: customer, owner. Wrong PIN → 422 (`fields.pin` names the attempts left). The
+        3rd wrong PIN, or any PIN while locked → 423 and the transfer is cancelled; reset the
+        PIN in settings (`pin_reset`).
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PINRequest" }
+      responses:
+        "200":
+          description: PIN accepted; a code was emailed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferChallenge" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /transfers/{transfer_id}/otp/resend:
+    post:
+      tags: [transfers]
+      operationId: resendTransferOTP
+      description: "Access: customer, owner. 60 s between codes; also extends the draft by 10 minutes."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      responses:
+        "200":
+          description: A new code; use the new `challenge_id`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferChallenge" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /transfers/{transfer_id}/confirm:
+    post:
+      tags: [transfers]
+      operationId: confirmTransfer
+      description: |
+        Access: customer, owner. Balance, limits and statuses are checked again; if one no
+        longer holds, the transfer becomes `failed` and the error says why (refetch the
+        transfer to show its state).
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChallengeRequest" }
+      responses:
+        "200":
+          description: Completed, or held for review.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferResult" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423": { $ref: "#/components/responses/Locked" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /transfers/{transfer_id}/cancel:
+    post:
+      tags: [transfers]
+      operationId: cancelTransfer
+      description: "Access: customer, owner. Only a draft (awaiting PIN or code)."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      responses:
+        "200":
+          description: Cancelled.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferCancelled" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Notifications =================
+  /me/notifications:
+    get:
+      tags: [notifications]
+      operationId: listNotifications
+      description: "Access: full session (any role)."
+      security: [{ session: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+        - name: unread_only
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Notifications, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationsPage" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /me/notifications/{notification_id}/read:
+    post:
+      tags: [notifications]
+      operationId: markNotificationRead
+      description: "Access: full session, owner."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/NotificationID" }]
+      responses:
+        "204": { $ref: "#/components/responses/NoContent" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Staff =================
+  /staff/summary:
+    get:
+      tags: [staff]
+      operationId: getStaffSummary
+      description: "Access: support, manager. What waits for staff; `held_transfers` is null for support."
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: Counts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSummary" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/kyc:
+    get:
+      tags: [staff]
+      operationId: listKYCQueue
+      description: "Access: support, manager. Oldest first."
+      security: [{ session: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/KYCStatus" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: KYC documents with this status (default `pending`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KYCQueuePage" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/kyc/{kyc_id}:
+    get:
+      tags: [staff]
+      operationId: getKYC
+      description: "Access: support, manager."
+      security: [{ session: [] }]
+      parameters: [{ $ref: "#/components/parameters/KYCID" }]
+      responses:
+        "200":
+          description: The document's details (not its contents).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KYCDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/kyc/{kyc_id}/document:
+    get:
+      tags: [staff]
+      operationId: downloadKYCDocument
+      description: "Access: support, manager. Always an attachment, sandboxed; never render it inline. Audited."
+      security: [{ session: [] }]
+      parameters: [{ $ref: "#/components/parameters/KYCID" }]
+      responses:
+        "200":
+          description: The file.
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            image/jpeg:
+              schema: { type: string, format: binary }
+            image/png:
+              schema: { type: string, format: binary }
+        "404": { $ref: "#/components/responses/NotFound" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/kyc/{kyc_id}/decision:
+    post:
+      tags: [staff]
+      operationId: decideKYC
+      description: "Access: support, manager. Approval opens the account and pays the welcome credit."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/KYCID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KYCDecisionRequest" }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KYCDecision" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/customers:
+    get:
+      tags: [staff]
+      operationId: lookUpCustomer
+      description: "Access: support, manager. Exact customer ID only. Audited."
+      security: [{ session: [] }]
+      parameters:
+        - name: customer_id
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/CustomerID" }
+      responses:
+        "200":
+          description: The customer, masked.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomerLookup" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/requests:
+    get:
+      tags: [staff]
+      operationId: listStaffRequests
+      description: "Access: support, manager. Oldest first."
+      security: [{ session: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/StaffRequestStatus" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Requests with this status (default `pending`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffRequestsPage" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      tags: [staff]
+      operationId: raiseStaffRequest
+      description: "Access: support, manager. Expires after 24 hours."
+      security: [{ session: [], csrf: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RaiseStaffRequest" }
+      responses:
+        "201":
+          description: Raised.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffRequestRaised" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/requests/{request_id}/approve:
+    post:
+      tags: [staff]
+      operationId: approveStaffRequest
+      description: "Access: manager, never the request's maker (403). Needs a fresh authenticator code."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/RequestID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TOTPCodeRequest" }
+      responses:
+        "200":
+          description: Approved and applied.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Approved" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/requests/{request_id}/reject:
+    post:
+      tags: [staff]
+      operationId: rejectStaffRequest
+      description: "Access: manager, never the request's maker (403)."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/RequestID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReasonRequest" }
+      responses:
+        "200":
+          description: Rejected.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Rejected" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/transfers/held:
+    get:
+      tags: [staff]
+      operationId: listHeldTransfers
+      description: "Access: manager."
+      security: [{ session: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Transfers held for review.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HeldTransfersPage" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/transfers/{transfer_id}/release:
+    post:
+      tags: [staff]
+      operationId: releaseHeldTransfer
+      description: "Access: manager. Needs a fresh authenticator code. Re-checks the balance and statuses."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TOTPCodeRequest" }
+      responses:
+        "200":
+          description: Released (completed) or failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReleaseResult" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/transfers/{transfer_id}/reject:
+    post:
+      tags: [staff]
+      operationId: rejectHeldTransfer
+      description: "Access: manager."
+      security: [{ session: [], csrf: [] }]
+      parameters: [{ $ref: "#/components/parameters/TransferID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReasonRequest" }
+      responses:
+        "200":
+          description: Rejected; no money moved.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Rejected" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /staff/security-events:
+    get:
+      tags: [staff]
+      operationId: listSecurityEvents
+      description: "Access: support, manager, auditor. Newest first."
+      security: [{ session: [] }]
+      parameters:
+        - name: type
+          in: query
+          description: An action name, e.g. `login_failed`.
+          schema: { type: string, pattern: '^[a-z_]{1,64}$' }
+        - name: reason
+          in: query
+          description: "Only events whose `details.reason` is this, e.g. `not_found` for refusals or `bad_password`."
+          schema: { type: string, pattern: '^[a-z_]{1,64}$' }
+        - { $ref: "#/components/parameters/FromDate" }
+        - { $ref: "#/components/parameters/ToDate" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Security events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  # ================= Audit and system =================
+  /audit/logs:
+    get:
+      tags: [audit]
+      operationId: listAuditLog
+      description: "Access: auditor. Newest first."
+      security: [{ session: [] }]
+      parameters:
+        - name: action
+          in: query
+          schema: { type: string, pattern: '^[a-z_]{1,64}$' }
+        - name: reason
+          in: query
+          description: "Only events whose `details.reason` is this, e.g. `not_found` for refusals or `bad_password`."
+          schema: { type: string, pattern: '^[a-z_]{1,64}$' }
+        - { $ref: "#/components/parameters/FromDate" }
+        - { $ref: "#/components/parameters/ToDate" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: Audit entries.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /audit/verify:
+    post:
+      tags: [audit]
+      operationId: verifyAuditChain
+      description: "Access: auditor. Walks the whole hash chain."
+      security: [{ session: [], csrf: [] }]
+      responses:
+        "200":
+          description: The result of the chain check.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditVerification" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /internal/cron/cleanup:
+    get:
+      tags: [system]
+      operationId: runCronCleanup
+      description: "Access: cron (bearer). Safe to run twice."
+      security: [{ cron: [] }]
+      responses:
+        "200":
+          description: What was cleaned.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CronResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        default: { $ref: "#/components/responses/Error" }

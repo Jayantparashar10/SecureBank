@@ -1,0 +1,191 @@
+{
+  "description": "Shared format cases for client and server validation. Read by backend/internal/platform/validate tests and by the frontend zod tests, so the two rule sets cannot drift. `text` is the remark and staff reasons (their lengths are checked separately). Format only: amount > 0, transfer limits and weak-PIN rules are checked separately by the services.",
+  "fields": {
+    "customer_id": {
+      "pattern": "^SB[0-9]{8}$",
+      "valid": [
+        "SB12345678",
+        "SB00000000",
+        "SB99999999"
+      ],
+      "invalid": [
+        "",
+        "sb12345678",
+        "SB1234567",
+        "SB123456789",
+        " SB12345678",
+        "SB12345678 ",
+        "SB12345678\n",
+        "SB1234567a",
+        "SВ12345678",
+        "SB１２３４５６７８",
+        "SB٠١٢٣٤٥٦٧",
+        "SB 1234567",
+        "' OR '1'='1"
+      ]
+    },
+    "amount": {
+      "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$",
+      "valid": [
+        "1",
+        "0.01",
+        "0.5",
+        "5000",
+        "5000.00",
+        "25000.00",
+        "9999999",
+        "9999999.99",
+        "0005.00"
+      ],
+      "invalid": [
+        "",
+        "-500",
+        "+5",
+        "5000.123",
+        "1e9",
+        "999999999999999999",
+        "10000000",
+        " 100",
+        "100 ",
+        "100\n",
+        "1,000",
+        ".5",
+        "5.",
+        "5000.00.00",
+        "１００",
+        "٥٠٠",
+        "0x10",
+        "NaN",
+        "Infinity"
+      ]
+    },
+    "mobile": {
+      "pattern": "^[6-9][0-9]{9}$",
+      "valid": [
+        "9876543210",
+        "6000000000",
+        "7999999999",
+        "8123456789"
+      ],
+      "invalid": [
+        "",
+        "5876543210",
+        "0987654321",
+        "987654321",
+        "98765432101",
+        "+919876543210",
+        "98765 43210",
+        "9876543210 ",
+        "९८७६५४३२१०",
+        "９８７６５４３２１０"
+      ]
+    },
+    "name": {
+      "pattern": "^[A-Za-z][A-Za-z .'-]{1,59}$",
+      "valid": [
+        "Ravi Sharma",
+        "Jo",
+        "Anne-Marie O'Neil",
+        "J. R. Smith",
+        "Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "invalid": [
+        "",
+        "A",
+        " Ravi",
+        "-Ravi",
+        "Ravi1",
+        "Ravi_Sharma",
+        "<script>alert(1)</script>",
+        "<img src=x onerror=alert(1)>",
+        "Rávi",
+        "Аnna",
+        "Ravi\nSharma",
+        "Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "'; DROP TABLE accounts; --"
+      ]
+    },
+    "otp": {
+      "pattern": "^[0-9]{6}$",
+      "valid": [
+        "000000",
+        "123456",
+        "999999"
+      ],
+      "invalid": [
+        "",
+        "12345",
+        "1234567",
+        "12345a",
+        " 123456",
+        "123456 ",
+        "123456\n",
+        "12 3456",
+        "-12345",
+        "１２３４５６"
+      ]
+    },
+    "pin": {
+      "pattern": "^[0-9]{6}$",
+      "valid": [
+        "482915",
+        "093741",
+        "710264"
+      ],
+      "invalid": [
+        "",
+        "48291",
+        "4829150",
+        "48291a",
+        " 482915",
+        "482915 ",
+        "482915\n",
+        "48 2915",
+        "٤٨٢٩١٥"
+      ]
+    },
+    "nickname": {
+      "pattern": "^[A-Za-z0-9 ]{1,30}$",
+      "valid": [
+        "Mom",
+        "Rahul Sharma",
+        "Flat 4B rent",
+        "a",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Ravi 2"
+      ],
+      "invalid": [
+        "",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "Rahul\n",
+        "Ravi-Kumar",
+        "O'Neil",
+        "Café",
+        "Ravi\t",
+        "<b>",
+        "Ravi K",
+        "Ｒavi"
+      ]
+    },
+    "text": {
+      "pattern": "^[^\\x00-\\x09\\x0B-\\x1F\\x7F-\\x9F]*$",
+      "valid": [
+        "",
+        "Rent for March",
+        "Line one\nline two",
+        "₹500 for चाय",
+        "O'Neil <b>",
+        "=1+2"
+      ],
+      "invalid": [
+        "a\u0000b",
+        "\u0000",
+        "tab\there",
+        "cr\r",
+        "esc\u001b[31m",
+        "del",
+        "c1"
+      ]
+    }
+  }
+}
