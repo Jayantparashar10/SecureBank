@@ -1,0 +1,28 @@
+# Local development stack. Ports bind to 127.0.0.1 only, so nothing is exposed
+# to the network. The credentials below are for this local database only.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: securebank
+      POSTGRES_PASSWORD: securebank_local
+      POSTGRES_DB: securebank
+    ports:
+      - "127.0.0.1:5433:5432" # 5433 on the host: a Homebrew Postgres 14 already uses 5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/db/init:/docker-entrypoint-initdb.d:ro # creates sb_migrator, sb_app, securebank_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U securebank -d securebank"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1:1025:1025" # SMTP
+      - "127.0.0.1:8025:8025" # web UI and REST API (read OTPs in tests)
+
+volumes:
+  pgdata:

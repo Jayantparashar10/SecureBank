@@ -1,0 +1,3 @@
+# Secrets never enter the repo.
+.env*
+!.env.example
